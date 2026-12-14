@@ -40,13 +40,73 @@ import { createRequire } from 'node:module'
 
 const nodeRequire = createRequire(import.meta.url)
 let nativeImage = null
-try {
-  const electron = nodeRequire('electron')
-  if (electron?.nativeImage) nativeImage = electron.nativeImage
-} catch { /* plain Node (tests): image downscale unavailable */ }
+// DSH Desktop 的 Host 进程运行在 app.asar 内，`require('electron')` 在 ASAR 里
+// 通常解析不到（实测 MODULE_NOT_FOUND，见 bb_diagnostics.image.nativeImage=false）。
+// 缺了它只是"不能降采样"，图片会按原尺寸上传（最多 4096px / 8MB），不致命；
+// 这里多试几个真实存在的解析根，能拿到就拿到。
+for (const spec of ['electron', '../../node_modules/electron']) {
+  if (nativeImage) break
+  try {
+    const electron = nodeRequire(spec)
+    if (electron?.nativeImage) nativeImage = electron.nativeImage
+  } catch { /* try next */ }
+}
+if (!nativeImage && process.resourcesPath) {
+  try {
+    const electron = nodeRequire(path.join(process.resourcesPath, 'app.asar', 'node_modules', 'electron'))
+    if (electron?.nativeImage) nativeImage = electron.nativeImage
+  } catch { /* plain Node (tests) or fused build */ }
+}
 
 export const name = 'blockbench-agent'
 export const inject = ['tools', 'commands']
+
+// 插件版本单一来源：避免包版本与 /bb-agent/status、system.hello 里写死的字符串漂移。
+const PLUGIN_VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version }
+  catch { return '0.0.0' }
+})()
+
+/**
+ * 相机参数 schema。
+ *
+ * 0.3.0-rc.2 的 dsh-tools 会**强制校验**模型传来的参数（validateJsonSchemaValue），
+ * 而 `{ type:'object', additionalProperties:false }` 且**没有 properties** 等于
+ * "任何字段都不合法" —— 实测 `bb_look camera={azimuth:45}` 直接被拒：
+ * `"camera.azimuth" is not a declared property (additionalProperties: false)`。
+ * 所以这里必须显式列出 properties（与 bridge 的 render.sheet 参数一致）。
+ */
+const CAMERA_PARAM_SCHEMA = {
+  type: 'object',
+  description: '{azimuth,elevation,distance,target,projection:"ortho"|"persp",fov,padding}',
+  properties: {
+    azimuth: { type: 'number' },
+    elevation: { type: 'number' },
+    distance: { type: 'number' },
+    // bridge 的 Camera def（spec/tool-manifest.json $defs.Camera）里 target 是 [x,y,z]。
+    target: { type: 'array', items: { type: 'number' } },
+    projection: { type: 'string', enum: ['ortho', 'persp'] },
+    fov: { type: 'number' },
+    padding: { type: 'number' },
+  },
+  additionalProperties: false,
+}
+
+/**
+ * 一格渲染单元的 schema（render.sheet 的 cells 元素）。
+ * `cells` 之前只声明成无 items 的 array，模型传什么都能过；补上 items 后
+ * 至少把明显写错的形状（字符串、数字）挡在工具体之前。
+ */
+const SHEET_CELL_SCHEMA = {
+  type: 'object',
+  properties: {
+    view: { type: 'string' },
+    camera: CAMERA_PARAM_SCHEMA,
+    time: { type: 'number' },
+    label: { type: 'string' },
+  },
+  additionalProperties: true,
+}
 
 const DEFAULTS = {
   // 可移植默认值：不写死机器路径。真实项目请用 cordis/profile 配置覆盖为 <仓库>/models。
@@ -157,8 +217,21 @@ function renderWithAutoLook(value) {
 }
 
 export function apply(ctx, config = {}) {
-  const cfg = { ...DEFAULTS, ...config }
-  const workspace = path.resolve(cfg.workspaceRoot, cfg.project || 'default')
+  // 空字符串必须当"未配置"处理：`{ ...DEFAULTS, ...config }` 里 '' 会**覆盖**默认值，
+  // 于是 path.resolve('', project) 会落在 process.cwd()（Host 进程的 cwd，实测是
+  // profile 目录）下，而不是 DEFAULT 的 ~/.dsh-blockbench-agent/workspace。
+  // 这一步把空串/null 折回各自默认值，之后再校验类型。
+  const cfg = { ...DEFAULTS }
+  for (const [key, value] of Object.entries(config ?? {})) {
+    if (value === '' || value === null || value === undefined) continue
+    cfg[key] = value
+  }
+  // workspaceRoot 若给了相对路径，按"当前会话工作目录 > process.cwd()"解析：
+  // 用户写 './models' 时希望是仓库根的 models，而不是 Host 安装目录。
+  const baseDir = cfg.workspaceRoot
+  const workspace = path.isAbsolute(baseDir)
+    ? path.resolve(baseDir, cfg.project || 'default')
+    : path.resolve(process.cwd(), baseDir, cfg.project || 'default')
   const runtimeTag = `${process.pid}-${randomBytes(3).toString('hex')}`
   const userDataDir = path.join(workspace, '.bb', `userdata-${runtimeTag}`)
   const attachments = ctx.get?.('attachments')
@@ -198,6 +271,7 @@ export function apply(ctx, config = {}) {
     revision: 0, guiVisible: false, disposed: false, restartAttempts: 0, reconnectTimer: null,
     revisionSynced: false, lastChange: null, safeMode: false,
     ready: null, readyResolve: null, readyReject: null,
+    baeAutoDetected: false,
   }
   state.ready = new Promise((resolve, reject) => { state.readyResolve = resolve; state.readyReject = reject })
   state.ready.catch(() => {})
@@ -213,7 +287,7 @@ export function apply(ctx, config = {}) {
         return {
           protocol: 'bb-agent/1',
           transport: 'ws',
-          server: { name: 'bb-agent-runtime', version: '0.9.4', blockbench: '5.2.2' },
+          server: { name: 'bb-agent-runtime', version: PLUGIN_VERSION, blockbench: '5.2.2' },
           capabilities: {
             render: { offscreen: true, transparent: true, max_size: 4096, antialias: ['off', 'msaa'] },
             texture: { layers: true, max_size: 8192 },
@@ -395,6 +469,54 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       log('safe-mode restart failed:', error?.message)
       return false
+    }
+  }
+
+  // ------------------------------------------------------------ BAE 自动定位
+  // `cordis.patch.yml` 刻意不写死机器路径（executable/appPath 留空），但"留空就什么都不做"
+  // 会让 autoStart:true 变成静默空转：bb_diagnostics 报 connected:false、childPid:null，
+  // 用户完全看不出这是"没配置"还是"起不来"（实测如此）。
+  // 这里按插件包自己的位置（packages/dsh-blockbench-agent → 仓库根）自动探测 BAE 产物；
+  // 探测不到才退回"等外部连接"，并在 lastError 里留下可诊断的原因。
+  function detectBae() {
+    const exeName = process.platform === 'win32' ? 'electron.exe' : 'electron'
+    const roots = []
+    // 1) 显式环境变量
+    if (process.env.BB_AGENT_REPO_ROOT) roots.push(process.env.BB_AGENT_REPO_ROOT)
+    // 2) 插件包 → 仓库根（packages/<pkg> → ../../）
+    try { roots.push(path.resolve(new URL('../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) } catch { /* ignore */ }
+    // 3) 当前工作目录及其两级祖先（用户在仓库里开会话时最常见）
+    let dir = process.cwd()
+    for (let i = 0; i < 3; i += 1) { roots.push(dir); dir = path.dirname(dir) }
+
+    for (const root of roots) {
+      if (!root) continue
+      const appPath = path.join(root, 'dist', 'bb-agent-app')
+      const executable = path.join(root, 'vendor', 'blockbench', 'node_modules', 'electron', 'dist', exeName)
+      const bridge = path.join(appPath, 'agent', 'bb-agent-bridge.js')
+      if (fs.existsSync(executable) && fs.existsSync(bridge)) {
+        return { executable, appPath, pluginPath: bridge, root }
+      }
+    }
+    return null
+  }
+
+  if (cfg.autoStart && (!cfg.executable || !cfg.appPath)) {
+    const found = detectBae()
+    if (found) {
+      cfg.executable = cfg.executable || found.executable
+      cfg.appPath = cfg.appPath || found.appPath
+      cfg.pluginPath = cfg.pluginPath || found.pluginPath
+      state.baeAutoDetected = true
+      log(`auto-detected BAE: app=${cfg.appPath} exe=${cfg.executable}`)
+    } else {
+      state.lastError = {
+        code: 'BAE_NOT_CONFIGURED',
+        message: 'executable/appPath 为空，且未在仓库根探测到 dist/bb-agent-app + vendor/blockbench',
+        hint: '在 profile 的 cordis.patch.yml 里给 blockbench-agent 行写 executable/appPath/workspaceRoot；或设 BB_AGENT_REPO_ROOT；或用 --rpc-url/--token 从外部启动 BAE',
+        searched: { cwd: process.cwd(), env: 'BB_AGENT_REPO_ROOT' },
+      }
+      log('BAE not configured and not auto-detectable; waiting for an external BAE to connect')
     }
   }
 
@@ -680,6 +802,8 @@ export function apply(ctx, config = {}) {
   /** step 级合并：<turn:step, { at, count }>。 */
   const autoLookSteps = new Map()
   let autoLookWrites = 0
+  /** 上一次 autoLook 的时间戳（用于 5 秒合并窗口，并在窗口外清理 Map）。 */
+  let autoLookLastAt = 0
 
   /**
    * 给一次写操作的结果附加"改完的样子"。
@@ -694,8 +818,21 @@ export function apply(ctx, config = {}) {
     const every = Math.max(1, Math.round(cfg.autoLookEvery) || 1)
     if (autoLookWrites % every !== 0) return { blocks: [], reason: 'skipped-by-frequency' }
 
-    // step 级合并：同一个 step 里只保留最后一次（后续替换前一次的附图）
-    const stepKey = `${exec?.log?.turn ?? 0}:${exec?.log?.step ?? 0}`
+    // step 级合并：同一个 step 里只保留最后一次（后续替换前一次的附图）。
+    //
+    // ⚠️ 0.3.0-rc.2 的 ToolRunContext **没有 `log` 字段**（dsh-tools/src/contracts.ts
+    // 的 ToolExecutionInput / ToolRunContext 都不含 log；turn/step 只在
+    // registry.ts 的 ToolBatchInput.log 上）。旧代码读 exec.log.turn/step 拿到的永远是
+    // undefined → 所有写操作都落进 "0:0" 这一个 key，跨 turn 无限累积，于是
+    // （a）"本步第 N 次写操作，已合并" 的计数是假的；
+    // （b）`autoLookSteps` 只增不减 → 内存泄漏。
+    // 现在改用 exec.token（每次执行唯一、同一 step 内稳定不可得）不能表达 step，
+    // 所以退化为"最近一次写操作的 5 秒窗口内视为同一 step"，并真正清理 Map。
+    const nowMs = Date.now()
+    const AUTO_LOOK_MERGE_WINDOW_MS = 5000
+    if (autoLookLastAt !== 0 && nowMs - autoLookLastAt > AUTO_LOOK_MERGE_WINDOW_MS) autoLookSteps.clear()
+    autoLookLastAt = nowMs
+    const stepKey = String(exec?.rootCallId ?? exec?.callId ?? 'unknown')
     const prev = autoLookSteps.get(stepKey)
     const merged = Boolean(prev)
 
@@ -963,8 +1100,8 @@ export function apply(ctx, config = {}) {
       + '用于确认造型、比例、配色、以及"刚改完到底长什么样"。返回一张拼图（约 180-260 token），比调三次 bb_render_views 便宜得多。'
       + 'cells 每项可为 {view:"front"} 或 {camera:{azimuth,elevation}}；不传则默认 front + iso_fr。',
     parameters: {
-      cells: { type: 'array', description: '格子列表：[{view:"front"} | {camera:{azimuth:45,elevation:15}}]；默认 front+iso_fr' },
-      camera: { type: 'object', description: '统一相机：{azimuth,elevation,distance,projection:"ortho"|"persp",fov,padding}', additionalProperties: false },
+      cells: { type: 'array', description: '格子列表：[{view:"front"} | {camera:{azimuth:45,elevation:15}}]；默认 front+iso_fr', items: SHEET_CELL_SCHEMA },
+      camera: CAMERA_PARAM_SCHEMA,
       focus: { type: 'string', description: '聚焦元素名（骨骼/方块），如 "Head"' },
       isolate: { type: 'string', description: '只渲染指定部件（骨骼名，多个用英文逗号分隔），其余隐藏并自动对焦到该部件。局部检查用：isolate:"LeftArm" 或 "AllHead,Bangs"' },
       zoom: { type: 'number', description: '配合 isolate 的额外放大倍数，默认 1；1.5–3 用来放大看细节（数值越大越近）' },
@@ -1075,7 +1212,7 @@ export function apply(ctx, config = {}) {
       to: { type: 'number', description: '结束时间（秒），默认整段长度' },
       samples: { type: 'number', description: '采样帧数，默认 4（2-16）' },
       cell: { type: 'number', description: '单格像素，默认 320' },
-      camera: { type: 'object', description: '统一相机角度（默认 iso_fr 略俯视）', additionalProperties: false },
+      camera: CAMERA_PARAM_SCHEMA,
       focus: { type: 'string', description: '聚焦元素' },
       background: { type: 'string', description: '底色' },
       attach: { type: 'boolean', description: '是否附图（默认 true）' },
@@ -2488,6 +2625,18 @@ let lastRefCanon = null
       try { if (state.connected) remote = await call('session.status', {}, 5000) } catch (error) { remote = errorResult(error) }
       return {
         ok: true, dsh: { pid: process.pid, platform: process.platform, node: process.version },
+        pluginVersion: PLUGIN_VERSION,
+        // 配置诊断：把"到底是没配置、还是配置了起不来"区分开。
+        config: {
+          workspaceRoot: cfg.workspaceRoot || '(未设置 → 默认 ~/.dsh-blockbench-agent/workspace)',
+          workspace,
+          project: cfg.project,
+          autoStart: cfg.autoStart,
+          executable: cfg.executable || '(未设置，且未自动探测到)',
+          appPath: cfg.appPath || '(未设置，且未自动探测到)',
+          pluginPath: cfg.pluginPath || '(由 appPath 推导)',
+          baeAutoDetected: !!state.baeAutoDetected,
+        },
         image: { nativeImage: !!nativeImage, maxDimension: cfg.imageMaxDimension, maxBytes: cfg.imageMaxBytes },
         transport: cfg.bridgeTransport || 'auto', safeMode: state.safeMode,
         runtime: {
@@ -2597,12 +2746,18 @@ let lastRefCanon = null
 
   // ------------------------------------------------------------ Web UI status endpoint
   // Client 插件（client.js）通过同源 GET /bb-agent/status 读取实时状态，避免额外 IPC。
+  //
+  // 0.2.2-rc.2 起 `webServer.register` 的 `auth` **默认 required**，而没写 auth 的路由
+  // 在 webServer.authorize 里会因为取不到 Peer 而返回 503/401（upgrade-guide
+  // v0.2.2-rc.2/connection-page-peer）。本路由只暴露"连接状态 + workspace 路径 + pid"，
+  // 没有任何密钥（RPC token 不在 payload 里），所以显式声明 anonymous。
   ctx.effect(() => {
     const webServer = ctx.get?.('webServer')
     if (!webServer?.register) return undefined
     return webServer.register({
       kind: 'exact',
       path: '/bb-agent/status',
+      auth: 'anonymous',
       handler: async (req, res) => {
         let remote = null
         try {
@@ -2610,7 +2765,7 @@ let lastRefCanon = null
         } catch { /* runtime busy */ }
         const payload = {
           ok: true,
-          version: '0.9.4',
+          version: PLUGIN_VERSION,
           connected: !!state.connected,
           state: remote?.state ?? (state.connected ? 'idle' : 'offline'),
           revision: remote?.revision ?? state.revision,
@@ -2646,6 +2801,3 @@ let lastRefCanon = null
     for (const dispose of registered) { try { dispose?.() } catch { /* ignore */ } }
   })
 }
-
-
-

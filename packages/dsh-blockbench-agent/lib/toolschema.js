@@ -16,6 +16,20 @@
  * （bb_session_start.resolution 等一大批工具一直这么写且正常工作）。
  */
 
+/**
+ * `{ type:'object', additionalProperties:false }` **且没有 properties** 是一个陷阱：
+ * schema 本身合法（DSH 不会拒绝注册），但它把**每一个**字段都判为非法。
+ * 实测 0.3.0-rc.2：`bb_look camera={azimuth:45}` →
+ *   `"camera.azimuth" is not a declared property (additionalProperties: false)`
+ * （validateJsonSchemaValue 在 dsh-tools/src/pipeline.ts 里对每次调用强制执行）。
+ * 这类写法在注册期完全静默，只有模型真的传了参数才失败 —— 所以必须静态拦下来。
+ */
+function isClosedEmptyObject(node) {
+  if (!isPlainObject(node) || node.type !== 'object') return false
+  if (node.additionalProperties !== false) return false
+  return !isPlainObject(node.properties) || Object.keys(node.properties).length === 0
+}
+
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
 }
@@ -37,6 +51,10 @@ export function lintSchema(node, pathName = 'schema') {
   if (t === 'object') {
     if (node.additionalProperties !== true && node.additionalProperties !== false) {
       errors.push(`${pathName}.additionalProperties must be explicitly true or false`)
+    }
+    if (isClosedEmptyObject(node)) {
+      errors.push(`${pathName} is a closed object with no properties: every field the model sends will be rejected;`
+        + ' list the accepted fields in `properties`, or use additionalProperties:true')
     }
   }
 

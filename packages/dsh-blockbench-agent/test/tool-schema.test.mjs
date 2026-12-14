@@ -63,3 +63,19 @@ test('嵌套 object 里的问题也能抓到', () => {
   }, 'parameters.x')
   assert.ok(r.errors.some((e) => /inner\.additionalProperties/.test(e)))
 })
+
+test('lint 抓到「closed object 无 properties」（回归：模型传任何字段都被拒）', () => {
+  const r = lintTools([{ name: 'w', parameters: { camera: { type: 'object', additionalProperties: false } } }])
+  assert.equal(r.ok, false)
+  assert.ok(r.errors.some((e) => /closed object with no properties/.test(e.message)))
+})
+
+test('有 properties 的 closed object 不误报', () => {
+  const r = lintTools([{
+    name: 'v',
+    parameters: {
+      camera: { type: 'object', properties: { azimuth: { type: 'number' } }, additionalProperties: false },
+    },
+  }])
+  assert.equal(r.ok, true, r.errors.map((e) => e.message).join('\n'))
+})

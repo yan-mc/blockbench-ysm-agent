@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-blockbench-agent",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "private": true,
   "type": "module",
   "description": "dsh Host plugin: semantic Blockbench modeling/texturing tools with headless render feedback",
@@ -23,6 +23,9 @@
     "assets/",
     "README.md"
   ],
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -36,7 +39,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/cordis": "*"
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2",
+    "@deepseek-ai/cordis": "~4.2.0"
   }
 }
